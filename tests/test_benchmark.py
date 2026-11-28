@@ -173,6 +173,12 @@ class ProcessTests(unittest.TestCase):
         self.assertEqual(result.stop, "output_limit")
         self.assertLessEqual(len(out), 10000)
 
+    def test_output_limit_counts_both_pipes(self):
+        result, out, err = self.execute(
+            "import sys; sys.stdout.write('x'*6000); sys.stderr.write('y'*6000)", timeout=5, max_output=10000)
+        self.assertEqual(result.stop, "output_limit")
+        self.assertLessEqual(len(out) + len(err), 10000)
+
     def test_tar_binary_stream_is_preserved(self):
         _, out, _ = self.execute("import sys; sys.stdout.buffer.write(bytes(range(256))*100)", timeout=5)
         self.assertEqual(out, bytes(range(256)) * 100)
@@ -264,6 +270,53 @@ class HarnessTests(unittest.TestCase):
         self.assertIsNone(harnesses.failure_kind('{"type":"result","is_error":false}', "", 0))
         self.assertEqual(harnesses.failure_kind("", "unknown failure", 1), "harness_error")
 
+    def test_completed_codex_turn_can_recover_its_own_transport_warnings(self):
+        warning = {"type": "error", "message": "Reconnecting... 2/5 (stream disconnected before completion: IO error: EOF)"}
+        started, done = {"type": "turn.started"}, {"type": "turn.completed"}
+        item = {"type": "item.completed", "item": {"text": "command returned an error: permission denied"}}
+        events = [started, warning, item, warning, done]
+        log = "\n".join(map(json.dumps, events))
+        self.assertIsNone(harnesses.failure_kind(log, "", 0, harness="codex"))
+        for other in ("claude", "opencode", None):
+            self.assertEqual(harnesses.failure_kind(log, "", 0, harness=other), "harness_error")
+        for stderr, kind in (("fatal: disk full", "harness_error"), ("error: unauthorized", "configuration_error")):
+            self.assertEqual(harnesses.failure_kind(log, stderr, 0, harness="codex"), kind)
+        self.assertEqual(harnesses.failure_kind(log, "", 1, harness="codex"), "transient_error")
+        broken = {"type": "turn.failed", "error": {"message": "stream disconnected before completion: EOF"}}
+        permanent = {"type": "error", "message": "model not found"}
+        other_error = {"type": "error", "message": "unknown CLI failure"}
+        for sequence, expected in (
+            ([started, warning], "transient_error"),
+            ([started, warning, broken], "transient_error"),
+            ([started, warning, permanent, done], "configuration_error"),
+            ([started, warning, other_error, done], "harness_error"),
+            ([started, warning, {"type": "turn.failed", "error": {"message": "other error"}}], "harness_error"),
+            ([started, warning, {"type": "item.completed", "item": done}], "transient_error"),
+            ([warning, started, done], "harness_error"),
+            ([started, done, warning], "harness_error"),
+            ([started, warning, started, done], "harness_error"),
+            ([started, warning, {"type": "thread.failed"}, done], "harness_error"),
+            ([started, {"type": "item.completed", "item": warning}, done], None),
+        ):
+            with self.subTest(sequence=sequence):
+                self.assertEqual(harnesses.failure_kind("\n".join(map(json.dumps, sequence)), "", 0,
+                                                       harness="codex"), expected)
+        self.assertEqual(harnesses.failure_kind(log + "\ntruncated log", "", 0, harness="codex"), "harness_error")
+
+    def test_completed_codex_reconnect_with_one_denied_tool_is_not_a_failed_turn(self):
+        log = '\n'.join(['{"type":"turn.started"}', '{"type":"error","message":"Reconnecting... 4/5"}',
+                         '{"type":"turn.completed"}'])
+        denial = ('2026-11-28T02:21:52.376561Z ERROR codex_core::tools::router: '
+                  r'error=exec_command failed: CreateProcess { message: "Rejected(\"`example` rejected: not permitted\")" }')
+        self.assertIsNone(harnesses.failure_kind(log, denial, 0, harness="codex"))
+        self.assertEqual(harnesses.failure_kind(log, denial + '\nfatal: disk full', 0, harness="codex"),
+                         "harness_error")
+        self.assertEqual(harnesses.failure_kind(log, denial + '\nerror: unauthorized', 0, harness="codex"),
+                         "configuration_error")
+        for text, code in [(log, 1), (log.splitlines()[1], 0),
+                           (log.replace('turn.completed', 'turn.failed'), 0)]:
+            self.assertIsNotNone(harnesses.failure_kind(text, denial, code, harness="codex"))
+
     def test_failure_detail_extracts_missing_runtime_error_from_stack_trace(self):
         message = 'error: bubblewrap is required for subprocess env scrubbing and isolation.'
         stderr = 'bundled JavaScript source\n\n' + message + '\n at sandbox.js:11\n\nBun v1.4.1 (Linux arm64)\n'
@@ -287,6 +340,7 @@ class HarnessTests(unittest.TestCase):
         self.assertNotIn("first_failure", prompt)
         self.assertNotIn("password", prompt)
         self.assertIn("read exactly one level from stdin", prompt)
+        self.assertIn("stdout and stderr together are limited to 128 KiB per level", prompt)
 
 
 class CorpusTests(unittest.TestCase):
@@ -410,7 +464,11 @@ class EvaluationTests(unittest.TestCase):
             def solver(command, **kwargs):
                 self.assertEqual(command, ["docker", "exec", "-i", "isolated-eval", "./run_solver"])
                 self.assertEqual(kwargs["input_text"], SIMPLE_LEVEL)
-                kwargs["stdout"].write_text(next(iterator))
+                self.assertEqual(kwargs["max_output"], 128 * 1024)
+                candidate = next(iterator)
+                if isinstance(candidate, Result):
+                    return candidate
+                kwargs["stdout"].write_text(candidate)
                 kwargs["stderr"].write_text("")
                 return Result(0, 0.01)
 
@@ -431,6 +489,12 @@ class EvaluationTests(unittest.TestCase):
 
     def test_complete_range(self):
         self.assertTrue(self.run_candidates(["F", "F"])["complete"])
+
+    def test_output_limit_is_not_a_solver_timeout(self):
+        result = self.run_candidates(["F", Result(-9, 0.2, "output_limit"), "F"])
+        failure = result["first_failure"]
+        self.assertEqual((result["highest_passed"], failure["level"], failure["status"]), (1, 2, "output_limit"))
+        self.assertIn("stdout and stderr exceeded 128 KiB combined", failure["reason"])
 
 
 class DockerPolicyTests(unittest.TestCase):

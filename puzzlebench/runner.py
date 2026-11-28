@@ -15,9 +15,10 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import agy, campaign
-from .evaluation import evaluate, level_set
-from .harnesses import Harness, PROVIDERS, auth_secrets, claude_settings, failure_detail, failure_kind, usage_from_events
+from . import agy, campaign, scoring
+from .evaluation import SOLVER_OUTPUT_LIMIT, evaluate, level_set
+from .harnesses import (Harness, PROVIDERS, auth_secrets, claude_settings, codex_disconnect,
+                        failure_detail, failure_kind, usage_from_events)
 from .process import run_process
 from .progress import AgentProgress
 from .sandbox import BenchmarkError, CLAUDE_SECCOMP, Docker, hash_tree
@@ -68,9 +69,13 @@ def seed_workspace(destination: Path) -> None:
 
 
 def compose_prompt(*, round_number: int, best: int, last: int | None,
-                   stale: int, stale_limit: int, level_timeout: float, full: bool) -> str:
+                   stale: int, stale_limit: int, level_timeout: float, full: bool,
+                   evaluation_start: int = 1, backtracking: bool = False) -> str:
     mode = "full public/private" if full else "public-only"
     feedback = "No previous score." if last is None else f"Last highest passed level: {last}. Best score: {best}."
+    if backtracking:
+        feedback += (f" Development evaluation starts at level {evaluation_start}. Earlier selected levels "
+                     "are assumed passed only for development; official scores must be verified from level 1.")
     return f"""Write and improve a general solver for Robot's Revenge.
 
 Read /bench/rules.md. The sample solver is ./solve_level.py. Trusted parsing,
@@ -79,8 +84,9 @@ Only odd-numbered public examples are available in /bench/levels_public.
 
 The fixed submission entrypoint is /workspace/run_solver. It must be executable,
 read exactly one level from stdin, and print its program on the last stdout line.
-No filename argument will be supplied. Diagnostics belong on stderr. Keep all
-solver sources and any build steps in /workspace; use /tmp for scratch files.
+No filename argument will be supplied. Keep diagnostics on stderr and brief:
+stdout and stderr together are limited to {SOLVER_OUTPUT_LIMIT // 1024} KiB per level.
+Keep all solver sources and any build steps in /workspace; use /tmp for scratch files.
 Your solver runs in a fresh, credential-free, offline container for each evaluation
 round. /workspace persists across levels within that evaluation, but not across
 rounds. Use installed Python, Node, g++, make, and libraries; no package downloads.
@@ -109,7 +115,8 @@ def status(run: Path, record: dict, *, emit: bool = True, **changes) -> None:
     lines = [f"Run: {record['id']}", f"Model: {record['harness']} / {record['model']}",
              f"Corpus: {record['conditions'].get('corpus_version', 'legacy (unversioned)')}",
              f"Phase: {record['phase']}", f"Round: {record.get('round', 0)}",
-             f"Best: {record.get('best_score', 0)}", f"Last: {record.get('last_score')}",
+             f"Verified best: {record.get('best_score', 0)}", f"Development best: {scoring.development_best(record)}",
+             f"Last: {record.get('last_score')}", f"Evaluation start: {record.get('evaluation_start', 1)}",
              f"No progress: {record.get('stale_count', 0)}/{record['conditions']['stale_limit']}",
              f"Agent elapsed: {record.get('agent_elapsed_seconds', 0)} seconds",
              f"Agent output: {record.get('agent_output_bytes', 0)} bytes",
@@ -120,7 +127,9 @@ def status(run: Path, record: dict, *, emit: bool = True, **changes) -> None:
                   f"Last agent output: {record['agent_quiet_seconds']} seconds ago"]
     (run / "status.md").write_text("\n".join(lines) + "\n")
     if emit:
-        print(f"[{record['phase']}] round={record.get('round', 0)} best={record.get('best_score', 0)}", flush=True)
+        start = f" start={record.get('evaluation_start', 1)}" if record["phase"] in {"evaluation", "verification"} else ""
+        print(f"[{record['phase']}] round={record.get('round', 0)} dev={scoring.development_best(record)} "
+              f"verified={record.get('best_score', 0)}{start}", flush=True)
 
 
 def check_inputs(run: Path, record: dict) -> None:
@@ -167,8 +176,8 @@ def listed_run_files(state: Path, *, include_archived: bool = False) -> list[Pat
 
 
 def summary_markdown(*, include_archived: bool = False) -> str:
-    lines = ["| Run | Harness | Model | Effort | Corpus | Mode | Range | Best | Rounds | Stop |",
-             "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
+    lines = ["| Run | Harness | Model | Effort | Corpus | Mode | Range | Verified best | Development best | Rounds | Stop |",
+             "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
     for path in sorted(listed_run_files(STATE, include_archived=include_archived)):
         record = json.loads(path.read_text())
         mode = "full" if record["conditions"]["full"] else "public-only"
@@ -178,6 +187,7 @@ def summary_markdown(*, include_archived: bool = False) -> str:
         level_range = f"1..{last}" if last else "auto"
         cells = [record["id"], record["harness"], record["model"], record.get("effort") or "default",
                  record["conditions"].get("corpus_version", "legacy"), mode, level_range, score,
+                 str(scoring.development_best(record)) if record["rounds"] else "unscored",
                  str(len(record["rounds"])), record.get("stop_reason", record["phase"])]
         lines.append("| " + " | ".join(str(s).replace("|", "\\|").replace("\n", " ") for s in cells) + " |")
     return "\n".join(lines) + "\n"
@@ -222,6 +232,8 @@ def run_experiment(args) -> Path:
     conditions = {
         "puzzle": "robotsrevenge", "corpus_version": version, "full": args.full, "end": args.end,
         "level_timeout": args.level_timeout, "evaluation_timeout": args.evaluation_timeout,
+        "evaluation_resume_from_best": args.evaluation_resume_from_best,
+        "evaluation_backtrack_levels": args.evaluation_backtrack_levels,
         "timeout": args.timeout, "round_timeout": args.round_timeout,
         "idle_timeout": args.idle_timeout, "max_rounds": args.max_rounds,
         "stale_limit": args.stale_limit, "max_attempts": args.max_attempts,
@@ -307,6 +319,41 @@ def verify_corpus(record, levels):
     return hashes
 
 
+def verify_development(run, record, row, levels, *, budget):
+    """Adjudicate the exact frozen candidate, never the latest agent workspace."""
+    c = record["conditions"]
+    if (not levels or levels[0][0] != 1
+            or [n for n, _ in levels] != sorted(map(int, record.get("corpus_sha256", {})))):
+        raise BenchmarkError("Verification requires the original range from level 1")
+    verify_corpus(record, levels)
+    source = run / row["workspace"]
+    if not source.resolve().is_relative_to(run.resolve()) or hash_tree(source) != row["workspace_sha256"]:
+        raise BenchmarkError("Development solver snapshot changed before verification")
+    check_inputs(run, record)
+    logs = run / f"verification-{uuid.uuid4().hex}"
+    with docker_for(c) as docker:
+        docker.preflight()
+        result = evaluate(docker, public=run / "inputs", workspace=source, levels=levels, logs=logs,
+                          timeout=c["level_timeout"], total_timeout=budget)
+    check_inputs(run, record)
+    if hash_tree(source) != row["workspace_sha256"] or result["start"] != 1:
+        raise BenchmarkError("Cannot attribute verification to the saved solver and full prefix")
+    score = result["highest_passed"]
+    clipped = (budget < c["evaluation_timeout"]
+               and (result["first_failure"] or {}).get("status") == "evaluation_timeout")
+    entry = {"round": row["round"], "log": str(logs.relative_to(run) / "evaluation.json"),
+             "score": score, "complete": result["complete"], "start": 1, "budget": budget,
+             "cut_short_by_run_budget": clipped}
+    record.setdefault("verifications", []).append(entry)
+    scoring.promote_verified(record, row, score)
+    if not clipped:
+        row["verification"] = entry
+        row["complete"] = result["complete"]
+        if row is record["rounds"][-1] and row["evaluation"]["complete"]:
+            record["last_score"] = score
+    return entry
+
+
 def execute_rounds(run: Path, record: dict, harness: Harness, *, auth_file: Path | None,
                    secret_archive: str | None, password_env: str) -> None:
     with run_lock(run):
@@ -314,11 +361,72 @@ def execute_rounds(run: Path, record: dict, harness: Harness, *, auth_file: Path
                         secret_archive=secret_archive, password_env=password_env)
 
 
+def recoverable_codex_attempts(run: Path, record: dict) -> list[dict] | None:
+    """Only reclassify the next ungraded submission, with its original attempt receipts."""
+    number = len(record["rounds"]) + 1
+    attempt = record.get("attempt")
+    # Use the attempt receipt, not the mutable run stop reason: grading can itself be interrupted.
+    if (record.get("harness") != "codex" or record.get("round") != number
+            or type(attempt) is not int or not 1 <= attempt <= record["conditions"]["max_attempts"]):
+        return None
+    directory = run / f"round-{number:03d}"
+    last = directory / f"attempt-{attempt:02d}"
+    if record.get("latest_workspace") != (last / "workspace").relative_to(run).as_posix():
+        return None
+    try:
+        attempts = [json.loads((directory / f"attempt-{i:02d}/result.json").read_text())
+                    for i in range(1, attempt + 1)]
+        if any(not isinstance(row, dict) or row.get("attempt") != i
+               or row.get("failure") != ("harness_error" if i == attempt else "transient_error")
+               for i, row in enumerate(attempts, 1)):
+            return None
+        receipt = attempts[-1]
+        if receipt["returncode"] != 0 or receipt["stop"] is not None:
+            return None
+        if codex_disconnect((last / "events.jsonl").read_text(), (last / "stderr.txt").read_text(),
+                            receipt["returncode"]) != "recovered":
+            return None
+    except (OSError, ValueError, KeyError):
+        return None
+    # Preserve the original result.json; record the correction with the scored round.
+    receipt.update(reclassified_from=receipt["failure"], failure=None, failure_detail=None)
+    return attempts
+
+
+def score_submission(run, record, source, hashes, attempts, window, assumed, deadline):
+    number = len(record["rounds"]) + 1
+    c = record["conditions"]
+    check_inputs(run, record)
+    wrapper = source / "run_solver"
+    if not wrapper.is_file() or not os.access(wrapper, os.X_OK):
+        return "missing_solver"
+    if hash_tree(source) != hashes:
+        raise BenchmarkError("Exported solver snapshot changed before evaluation")
+    start = window[0][0]
+    status(run, record, phase="evaluation", evaluation_start=start)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return "time_budget"
+    with docker_for(c) as docker:
+        summary = evaluate(docker, public=run / "inputs", workspace=source, levels=window,
+                           logs=run / f"round-{number:03d}" / "evaluation", timeout=c["level_timeout"],
+                           total_timeout=min(c["evaluation_timeout"], remaining))
+    check_inputs(run, record)
+    if hash_tree(source) != hashes:
+        raise BenchmarkError("Exported solver snapshot changed during evaluation")
+    round_record = {"round": number, "attempts": attempts, "workspace": source.relative_to(run).as_posix(),
+                    "workspace_sha256": hashes, "evaluation": summary}
+    scoring.record_round(record, round_record, start, assumed)
+    status(run, record, phase="round_complete")
+    return None
+
+
 def _execute_rounds(run: Path, record: dict, harness: Harness, *, auth_file: Path | None,
                     secret_archive: str | None, password_env: str) -> None:
     c = record["conditions"]
     started = time.monotonic()
     previous_seconds = record.get("active_seconds", 0)
+    recovered = recoverable_codex_attempts(run, record)
     record["active_started_at"] = now()
     for key in ("stop_reason", "error", "retry_delay", "harness_failure_detail"):
         record.pop(key, None)
@@ -346,11 +454,46 @@ def _execute_rounds(run: Path, record: dict, harness: Harness, *, auth_file: Pat
         # live only in this host-owned context and are never container mounts.
         with saved_levels(run, record, archive, password, extra) as levels:
             record["corpus_sha256"] = verify_corpus(record, levels)
-            for number in range(len(record["rounds"]) + 1, c["max_rounds"] + 1):
-                if time.monotonic() >= deadline:
+            while True:
+                if any(row["complete"] for row in record["rounds"]):
+                    stop_reason = "complete"
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
                     stop_reason = "time_budget"
                     break
+                terminal = ("no_progress" if record["stale_count"] >= c["stale_limit"] else
+                            "max_rounds" if len(record["rounds"]) >= c["max_rounds"] else None)
+                candidate = scoring.pending_candidate(record)
+                if candidate and (terminal or candidate["evaluation"]["complete"]):
+                    status(run, record, phase="verification", evaluation_start=1)
+                    check = verify_development(run, record, candidate, levels,
+                                               budget=min(remaining, c["evaluation_timeout"]))
+                    status(run, record, phase="verification_complete")
+                    if check["cut_short_by_run_budget"]:
+                        stop_reason = "time_budget"
+                        break
+                    continue
+                if terminal:
+                    stop_reason = terminal
+                    break
+                number = len(record["rounds"]) + 1
+                window, assumed = scoring.development_window(record, levels)
+                start = window[0][0]
                 round_dir = run / f"round-{number:03d}"
+                if recovered:
+                    print(f"Round {number}: Codex completed after reconnecting; grading its saved solver "
+                          "without a new model call.", flush=True)
+                    hashes = json.loads((source.parent / "workspace-sha256.json").read_text())
+                    partial = round_dir / "evaluation"
+                    if partial.exists():
+                        partial.rename(round_dir / f"interrupted-evaluation-{uuid.uuid4().hex}")
+                    stop = score_submission(run, record, source, hashes, recovered, window, assumed, deadline)
+                    if stop:
+                        stop_reason = stop
+                        break
+                    recovered = None
+                    continue
                 # An interrupted round is retained, never silently overwritten.
                 if round_dir.exists():
                     retained = run / f"interrupted-{number:03d}-{uuid.uuid4().hex[:6]}"
@@ -359,9 +502,10 @@ def _execute_rounds(run: Path, record: dict, harness: Harness, *, auth_file: Pat
                         source = retained / source.relative_to(round_dir)
                         record["latest_workspace"] = source.relative_to(run).as_posix()
                 round_dir.mkdir()
-                prompt = compose_prompt(round_number=number, best=record["best_score"], last=record["last_score"],
+                prompt = compose_prompt(round_number=number, best=scoring.development_best(record), last=record["last_score"],
                                         stale=record["stale_count"], stale_limit=c["stale_limit"],
-                                        level_timeout=c["level_timeout"], full=c["full"])
+                                        level_timeout=c["level_timeout"], full=c["full"], evaluation_start=start,
+                                        backtracking=c.get("evaluation_resume_from_best", False))
                 if harness.name == "agy":
                     prompt += ('\nUse call_mcp_tool for all file access and commands: ServerName="puzzlebench", '
                                'ToolName="shell", Arguments={"command":"...", "timeout":120}. It runs in '
@@ -374,7 +518,7 @@ def _execute_rounds(run: Path, record: dict, harness: Harness, *, auth_file: Pat
                 for attempt in range(1, c["max_attempts"] + 1):
                     attempt_dir = round_dir / f"attempt-{attempt:02d}"
                     attempt_dir.mkdir()
-                    status(run, record, phase="agent", round=number, attempt=attempt,
+                    status(run, record, phase="agent", round=number, attempt=attempt, evaluation_start=start,
                            agent_elapsed_seconds=0, agent_output_bytes=0,
                            agent_activity="starting harness", agent_remaining_seconds=max(0, int(round_deadline - time.monotonic())),
                            agent_quiet_seconds=0, agent_tool_elapsed_seconds=None)
@@ -397,7 +541,7 @@ def _execute_rounds(run: Path, record: dict, harness: Harness, *, auth_file: Pat
                             failure = "timeout"
                             break
                         with AgentProgress(attempt_dir / "events.jsonl", round_number=number,
-                                           best=record["best_score"], budget=allowed_time,
+                                           best=scoring.development_best(record), budget=allowed_time,
                                            save=lambda **fields: status(run, record, emit=False, **fields)) as progress:
                             result = run_process(
                                 ["docker", "exec", "-i", agent, *command], input_text=stdin,
@@ -410,7 +554,7 @@ def _execute_rounds(run: Path, record: dict, harness: Harness, *, auth_file: Pat
                         if harness.name == "agy":
                             failure, detail, usage = agy.outcome(text, stderr, result.returncode, model=harness.model)
                         else:
-                            failure = failure_kind(text, stderr, result.returncode)
+                            failure = failure_kind(text, stderr, result.returncode, harness=harness.name)
                             detail = failure_detail(text, stderr) if failure or result.stop else None
                             usage = usage_from_events(text)
                         failure = result.stop or failure
@@ -440,39 +584,9 @@ def _execute_rounds(run: Path, record: dict, harness: Harness, *, auth_file: Pat
                         print(f"Harness error: {record['harness_failure_detail']}", flush=True)
                     stop_reason = failure
                     break
-                check_inputs(run, record)
-                wrapper = source / "run_solver"
-                if not wrapper.is_file() or not os.access(wrapper, os.X_OK):
-                    stop_reason = "missing_solver"
-                    break
-                status(run, record, phase="evaluation")
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    stop_reason = "time_budget"
-                    break
-                with docker_for(c) as docker:
-                    summary = evaluate(docker, public=run / "inputs", workspace=source, levels=levels,
-                                       logs=round_dir / "evaluation", timeout=c["level_timeout"],
-                                       total_timeout=min(c["evaluation_timeout"], remaining))
-                check_inputs(run, record)
-                score = summary["highest_passed"]
-                improved = score > record["best_score"]
-                round_record = {"round": number, "score": score, "complete": summary["complete"],
-                                "attempts": attempts, "workspace": record["latest_workspace"],
-                                "workspace_sha256": hash_tree(source), "evaluation": summary}
-                record["rounds"].append(round_record)
-                record["last_score"] = score
-                record["stale_count"] = 0 if improved else record["stale_count"] + 1
-                if improved or "best_workspace" not in record:
-                    record["best_score"] = score
-                    record["best_workspace"] = record["latest_workspace"]
-                    record["best_workspace_sha256"] = hash_tree(source)
-                status(run, record, phase="round_complete")
-                if summary["complete"]:
-                    stop_reason = "complete"
-                    break
-                if record["stale_count"] >= c["stale_limit"]:
-                    stop_reason = "no_progress"
+                stop = score_submission(run, record, source, hashes, attempts, window, assumed, deadline)
+                if stop:
+                    stop_reason = stop
                     break
     except KeyboardInterrupt:
         stop_reason = "interrupted"
@@ -485,7 +599,10 @@ def _execute_rounds(run: Path, record: dict, harness: Harness, *, auth_file: Pat
                active_seconds=round(previous_seconds + time.monotonic() - started, 3))
         (STATE / "summary.md").write_text(summary_markdown())
         score_text = str(record["best_score"]) if record["rounds"] else "unscored"
-        print(f"Run saved: {run}\nScore: {score_text} ({'full' if c['full'] else 'public-only'}); stop={stop_reason}", flush=True)
+        print(f"Run saved: {run}\nVerified score: {score_text} ({'full' if c['full'] else 'public-only'}); stop={stop_reason}", flush=True)
+        if scoring.pending_candidate(record):
+            print("Development best is not verified. To verify without another model call:\n"
+                  f"  python3 benchmark.py verify {run}" + (" --full" if c["full"] else ""), flush=True)
 
 
 def resume_experiment(args) -> Path:
@@ -510,6 +627,23 @@ def apply_resume_timeout(record: dict, value: float | None) -> None:
     record["conditions"]["round_timeout"] = value
 
 
+def apply_resume_scoring(record, enabled, backtrack):
+    if enabled is None and backtrack is None:
+        return
+    if backtrack is not None and (type(backtrack) is not int or backtrack < 0):
+        raise BenchmarkError("--evaluation-backtrack-levels must be a nonnegative integer")
+    c = record["conditions"]
+    for key, value, default in (("evaluation_resume_from_best", enabled, False),
+                                ("evaluation_backtrack_levels", backtrack, scoring.DEFAULT_BACKTRACK)):
+        previous = c.get(key, default)
+        if value is not None and value != previous:
+            record.setdefault("condition_changes", []).append({
+                "changed_at": now(), "condition": key, "previous": previous, "value": value,
+                "completed_rounds": len(record["rounds"]), "reason": "explicit resume override",
+            })
+        c[key] = previous if value is None else value
+
+
 def _resume_experiment(args, run: Path) -> Path:
     record = json.loads((run / "run.json").read_text())
     if record.get("stop_reason") in {"complete", "no_progress", "max_rounds", "time_budget"}:
@@ -530,6 +664,7 @@ def _resume_experiment(args, run: Path) -> Path:
         elapsed = dt.datetime.now(dt.timezone.utc) - dt.datetime.fromisoformat(record["active_started_at"])
         record["active_seconds"] += max(0, elapsed.total_seconds())
     apply_resume_timeout(record, args.round_timeout)
+    apply_resume_scoring(record, args.evaluation_resume_from_best, args.evaluation_backtrack_levels)
     _execute_rounds(run, record, harness, auth_file=auth, secret_archive=args.secret_archive,
                     password_env=args.password_env)
     return run

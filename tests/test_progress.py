@@ -130,7 +130,7 @@ class ProgressTests(unittest.TestCase):
                 progress(1, 100)
                 progress(121, 100)
                 self.assertNotIn("\n", stream.getvalue())
-                self.assertIn("[agent r4] 2m01s elapsed | 7m59s left | best 337", stream.getvalue())
+                self.assertIn("[agent r4] 2m01s elapsed | 7m59s left | dev best 337", stream.getvalue())
                 self.assertIn("running 2m00s", stream.getvalue())
                 self.assertIn("last output 2m00s ago", stream.getvalue())
         self.assertTrue(stream.getvalue().endswith("\n"))

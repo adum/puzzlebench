@@ -211,8 +211,84 @@ TRANSIENT_ERRORS = (
 )
 
 
-def failure_kind(stdout: str, stderr: str, returncode: int) -> str | None:
+def _error_event(event: dict) -> bool:
+    return (event.get("type") in {"error", "turn.failed"} or event.get("is_error")
+            or (event.get("type") == "result" and str(event.get("subtype", "")).startswith("error")))
+
+
+_RECONNECT = re.compile(r"Reconnecting\.\.\. [1-9]\d*/[1-9]\d*(?: \(stream disconnected before completion: .+\))?")
+_CODEX_TOOL_DENIAL = re.compile(
+    r'\d{4}-\d{2}-\d{2}T[\d:.]+Z ERROR codex_core::tools::router: '
+    r'error=exec_command failed: CreateProcess \{ message: "Rejected\(\\"`.+` rejected: .+\\"\)" \}'
+)
+
+
+def codex_disconnect(stdout: str, stderr: str, returncode: int) -> str | None:
+    """Recognize Codex transport events, never messages quoted inside a tool result."""
+    if not ("Reconnecting..." in stdout or "stream disconnected before completion:" in stdout):
+        return None
+    # A single tool call can be denied without ending the turn. Do not discard other diagnostics.
+    if any(line.strip() and not _CODEX_TOOL_DENIAL.fullmatch(line) for line in stderr.splitlines()):
+        return None
+    thread_seen = started = False
+    disconnected = False
+    explicit_failure = False
+    terminal = None
+    for line in stdout.splitlines():
+        if not line.strip():
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            return None
+        if not isinstance(event, dict) or terminal:
+            return None
+        kind = event.get("type")
+        if not isinstance(kind, str):
+            return None
+        if _error_event(event):
+            message = event.get("error") if kind == "turn.failed" else event.get("message")
+            if isinstance(message, dict):
+                message = message.get("message")
+            if (not isinstance(message, str)
+                    or any(word in message.lower() for word in PERMANENT_ERRORS)):
+                return None
+            if kind == "error" and _RECONNECT.fullmatch(message):
+                disconnected = True
+            elif kind in {"error", "turn.failed"} and message.startswith("stream disconnected before completion:"):
+                disconnected = True
+                explicit_failure = True
+                if kind == "turn.failed":
+                    terminal = kind
+            else:
+                return None
+        elif kind == "thread.started":
+            if thread_seen or started or disconnected:
+                return None
+            thread_seen = True
+        elif kind == "turn.started":
+            if started or disconnected:
+                return None
+            started = True
+        elif kind == "turn.completed":
+            if not started:
+                return None
+            terminal = kind
+        elif kind not in {"item.started", "item.updated", "item.completed"} or not started:
+            return None
+    if disconnected:
+        if not explicit_failure and returncode == 0 and terminal == "turn.completed":
+            return "recovered"
+        return "transient_error"
+    return None
+
+
+def failure_kind(stdout: str, stderr: str, returncode: int, *, harness: str | None = None) -> str | None:
     """Event errors matter even when a CLI exits zero; parse structured messages."""
+    if harness == "codex":
+        outcome = codex_disconnect(stdout, stderr, returncode)
+        if outcome:
+            return None if outcome == "recovered" else outcome
     errors = []
     for line in stdout.splitlines():
         try:
@@ -221,8 +297,7 @@ def failure_kind(stdout: str, stderr: str, returncode: int) -> str | None:
             continue
         if not isinstance(event, dict):
             continue
-        if (event.get("type") in {"error", "turn.failed"} or event.get("is_error")
-                or (event.get("type") == "result" and str(event.get("subtype", "")).startswith("error"))):
+        if _error_event(event):
             errors.append(json.dumps(event))
     text = "\n".join(errors + ([stderr, stdout] if returncode else [stderr])).lower()
     if any(word in text for word in ("max_tokens_truncation", "error_max_turns", "error_max_output_tokens")):

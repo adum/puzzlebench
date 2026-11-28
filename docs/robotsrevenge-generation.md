@@ -1,6 +1,6 @@
 # Robot's Revenge board generation
 
-## Current state (2026-11-27)
+## Current state (2026-11-28)
 
 **Keep v2.0 fixed at 544 boards.** Positions 1-512 mix the 412 original
 boards with 100 slots calibrated across five generators. Of those slots, 50
@@ -14,10 +14,12 @@ There are 272 public and 272 private boards in total. The
 | [Five-generator pilot](robotsrevenge-pilot-results.md): 100 boards, three archived solvers | All three solved 14 boards, one or two solved 44, and none solved 42. The middle group is why we order by **which solvers succeed**, not just board size. |
 | [Public extension replays](../puzzles/robotsrevenge/campaigns/v2.0/solver-replays.json): 16 boards, four archived solvers | GPT and both Opus solvers solved Branching boards 519 and 525; Carbon solved neither. All four missed the last eight boards (0/32). All 64 controls passed. |
 
-These are independent attempts; the [score table](../results_table.md) has
-no official v2.0 result yet. The extension separates some solvers, but there
-is no evidence that its final stage is harder than the one before it. Both
-had zero solves.
+The pilot and extension replays tested boards independently. In the first
+[official v2.0 run](../puzzles/robotsrevenge/results.md), GPT 6.1 Sol (high)
+passed levels 1-210 consecutively and did not reach the extension. The
+[leaderboard](../results_table.md) records that verified score. The replay
+results still give no evidence that the final extension stage is harder than
+the preceding one: neither stage had a solve.
 
 The [stage settings](../puzzlebench/campaign_spec.py) and
 [release builder](../puzzlebench/campaign_pack.py) are in Git. On the

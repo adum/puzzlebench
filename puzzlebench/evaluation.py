@@ -14,6 +14,9 @@ from .process import run_process
 from .sandbox import BenchmarkError, Docker, extract_files
 
 
+SOLVER_OUTPUT_LIMIT = 128 * 1024
+
+
 def load_core(public: Path):
     name = "_puzzlebench_trusted_robotsrevenge"
     spec = importlib.util.spec_from_file_location(name, public / "sensejump_core.py")
@@ -106,10 +109,15 @@ def evaluate(docker: Docker, *, public: Path, workspace: Path, levels: list[tupl
             result = run_process(
                 ["docker", "exec", "-i", container, "./run_solver"],
                 input_text=content, stdout=out, stderr=err,
-                timeout=min(timeout, remaining), max_output=128 * 1024,
+                timeout=min(timeout, remaining), max_output=SOLVER_OUTPUT_LIMIT,
             )
             status, reason = "pass", None
-            if result.stop:
+            if result.stop == "timeout" and remaining < timeout:
+                status, reason = "evaluation_timeout", "Overall evaluation budget exhausted"
+            elif result.stop == "output_limit":
+                status = "output_limit"
+                reason = f"Solver stdout and stderr exceeded {SOLVER_OUTPUT_LIMIT // 1024} KiB combined"
+            elif result.stop:
                 status, reason = result.stop, "Solver exceeded a time or output limit"
             elif result.returncode:
                 status, reason = "solver_error", f"Solver exited with status {result.returncode}"
@@ -121,7 +129,8 @@ def evaluate(docker: Docker, *, public: Path, workspace: Path, levels: list[tupl
                     status, reason = "invalid_solution", str(message)
             records.append({"level": number, "status": status, "reason": reason,
                             "elapsed_seconds": round(result.elapsed, 3)})
-            print(f"  Level {number}: {status} ({result.elapsed:.3f}s)", flush=True)
+            detail = f": {reason}" if status == "output_limit" else ""
+            print(f"  Level {number}: {status} ({result.elapsed:.3f}s){detail}", flush=True)
             if status != "pass":
                 break
             highest = number
@@ -129,7 +138,7 @@ def evaluate(docker: Docker, *, public: Path, workspace: Path, levels: list[tupl
         docker.remove(container)
     failure = next((record for record in records if record["status"] != "pass"), None)
     summary = {
-        "start": 1, "end": levels[-1][0], "level_timeout": timeout,
+        "start": levels[0][0], "end": levels[-1][0], "level_timeout": timeout,
         "evaluation_timeout": total_timeout, "highest_passed": highest,
         "solved": sum(record["status"] == "pass" for record in records),
         "total": len(levels), "complete": failure is None and len(records) == len(levels),

@@ -206,7 +206,7 @@ class AgentProgress:
                       agent_quiet_seconds=quiet, agent_tool_elapsed_seconds=tool_elapsed)
             self.saved_key, self.last_saved = key, elapsed
         prefix = (f"[agent r{self.round_number}] {duration(elapsed)} elapsed | {duration(remaining)} left"
-                  f" | best {self.best} | ")
+                  f" | dev best {self.best} | ")
         quiet_text = f"; last output {duration(quiet)} ago" if quiet >= 10 else ""
         line = prefix + label + quiet_text
         if self.terminal:
@@ -215,7 +215,7 @@ class AgentProgress:
             description = label.removesuffix(running) if running else label
             if len(prefix + running + quiet_text) + 16 > width:
                 prefix = (f"[agent r{self.round_number}] {duration(elapsed)} | {duration(remaining)} left"
-                          f" | best {self.best} | ")
+                          f" | dev best {self.best} | ")
                 running = f" ({duration(tool_elapsed)})" if tool_elapsed is not None else ""
                 quiet_text = f"; quiet {duration(quiet)}" if quiet >= 10 else ""
             available = max(0, width - len(prefix + running + quiet_text))

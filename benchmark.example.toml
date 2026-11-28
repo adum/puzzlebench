@@ -4,6 +4,8 @@
 corpus = "v2.0"
 full = false
 level_timeout = 600
+evaluation_resume_from_best = true
+evaluation_backtrack_levels = 20
 round_timeout = 43200
 timeout = 43200
 max_rounds = 20

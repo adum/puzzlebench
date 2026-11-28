@@ -147,10 +147,30 @@ The trusted verifier runs outside the submitted workspace. Model continuations
 receive only the last score, best score, and no-progress count, without private
 checker traces, level contents, candidate programs, or failure details.
 
-Every evaluation starts at level 1 and stops at the first failure. Missing levels
-are an error, and skipped prefixes never receive assumed credit. There is no
-resume-from-best shortcut. The final score is the best verified round and includes
-a hash of the exact solver snapshot used for that round.
+**Development rounds:** the first pass starts at 1. Later passes start at
+`max(1, development_best - 20)` and stop at the first failure. This uses the
+best absolute position in this run, not the last round's result. With a best
+of 187, the next full pass starts at 167. Public-only passes start at the
+first odd position at or above the calculated start. Skipped boards are
+assumed solved **only for development**: a solver rejected on its first
+tested board gets the previous eligible position, not credit for that board.
+Startup failures do not earn a score. The full corpus is still checked for
+missing or changed boards.
+
+**Verified score:** only a run of the exact saved solver from level 1 can
+advance `best_score` or replace `best_workspace`. When a shortened pass
+reaches the end, or development stops for stale rounds or the round limit,
+the runner checks the leading unverified candidate from level 1 in a fresh
+solver container. A pass that already started at 1 needs no duplicate check.
+If a candidate breaks earlier boards, the verified best never decreases.
+If it cleared the shortened range but fails verification, the next development
+round (if one remains) starts at 1 to expose that regression.
+
+`status`, `summary` and `run.json` distinguish development from verified
+scores. Each round records its start, assumed prefix, and solver snapshot;
+verification records point to their own evaluation logs. Only a **verified
+full/private** score should be promoted to the leaderboard, never a
+provisional or public-only score.
 
 ## Budgets and continuation
 
@@ -162,7 +182,10 @@ Defaults:
 | Agent time per round, including retries (`--round-timeout`) | 43,200 seconds (12 hours) |
 | Agent quiet-output limit (`--idle-timeout`) | Disabled (0) |
 | Solver time per level (`--level-timeout`) | 600 seconds |
+| Solver output per level (stdout and stderr combined) | 128 KiB |
 | Evaluation time per round (`--evaluation-timeout`) | 3,600 seconds |
+| Backtrack from development best (`--evaluation-resume-from-best`) | Enabled for new runs |
+| Positions to retest behind the best (`--evaluation-backtrack-levels`) | 20 (0 starts at the best itself) |
 | Maximum rounds (`--max-rounds`) | 20 |
 | Consecutive rounds without improvement (`--stale-limit`) | 3 |
 | Attempts per agent round (`--max-attempts`) | 5 |
@@ -177,12 +200,19 @@ does not reproduce a harness's interactive conversation-resume behavior.
 Progress heartbeats update the terminal and saved status every 30 seconds. Quiet
 tool calls are not treated as stalled by default; an optional idle cutoff can be
 enabled explicitly without removing the overall and per-round wall-clock limits.
+During grading, `output_limit` means the solver exceeded the combined output
+cap, even if it only wrote diagnostics to stderr and still had time left.
 
 Recognized transient service/transport errors receive exponential backoff (15,
 30, 60, 120 seconds). If Antigravity's inference request ends with `EOF`, the next
 attempt starts a fresh CLI session with the solver files exported from the failed
 attempt. The failed attempt itself is not scored. Use `resume`, not a new `run`,
 to recover these files if an older runner stopped on this error.
+Codex can report `Reconnecting...` during a turn and then finish successfully.
+A clean exit with a final `turn.completed` is accepted if those transport
+warnings were the only turn errors. A separately logged rejection of a single
+tool command does not invalidate that completion; the command stays blocked.
+An unresolved disconnect is retried, not scored.
 Authentication, unsupported models/effort, and other permanent
 errors stop immediately. Structured error events are checked even when a CLI exits
 zero. Recognized response-length boundaries submit the partial workspace for
@@ -243,6 +273,10 @@ python3 benchmark.py resume .puzzlebench/runs/RUN_ID
 
 Original image and input/solver hashes are checked. Completed runs cannot be
 extended past their stopping condition; start another independent trial instead.
+If an older runner stopped with `harness_error` on a recovered Codex reconnect,
+`resume` checks the original event log and exit status. If they confirm a
+completed turn, it grades the saved solver before making any new model call.
+The original attempt logs are retained. Subsequent rounds proceed normally.
 For a full run, resuming authorizes the same full/private evaluation condition.
 Concurrent controllers of the same run are rejected. After a forced kill, elapsed
 wall time since the saved start is charged conservatively, including downtime.
@@ -257,6 +291,30 @@ The previous and new limits are retained in `run.json` under `condition_changes`
 Without that flag, resume keeps the original limit. A resumed call is still bounded
 by the remaining overall run budget; changing the round limit does not reset time
 already consumed or extend the overall 12-hour budget.
+
+Old runs keep their original start-at-1 policy when resumed without flags.
+To opt in on the **next resume**, without restarting the experiment:
+
+```sh
+python3 benchmark.py resume .puzzlebench/runs/RUN_ID --evaluation-resume-from-best
+```
+
+Use `--no-evaluation-resume-from-best` to start every round at 1, or
+`--evaluation-backtrack-levels N` to change the distance. Overrides on
+resume are recorded; they never rescore completed rounds.
+
+Automatic verification uses the normal evaluation limits and the remaining
+active run budget. If development is interrupted or that budget expires
+with a provisional best, explicitly verify it without calling a model:
+
+```sh
+python3 benchmark.py verify .puzzlebench/runs/FULL_RUN_ID --full
+```
+
+This separate scoring pass gets the saved evaluation budget, not new agent
+time. It verifies the pending candidate, updates the verified best only if
+earned, and does not publish a leaderboard entry. Omit `--full` for a
+public-only trial. If nothing is pending, no solver is run.
 
 Re-evaluate the saved best solver without invoking a model:
 
@@ -329,7 +387,7 @@ Docker crash cannot run cleanup; inspect `docker ps -a --filter name=pb-` and
 Docker isolation shares the host kernel (or Docker Desktop's VM); it is not an
 independent physical security boundary.
 
-The overall structure carries over Puzzle Runner's iteration, score-only feedback,
+The overall structure carries over Puzzle Runner's iteration, development backtracking, score-only feedback,
 and status records, and Tsumego Bench's explicit harness/model conditions, input
 snapshots, event logs, and permanent/transient failure distinction. Permission
 bypass is confined to the externally isolated containers, rather than depending

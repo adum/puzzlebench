@@ -6,13 +6,15 @@ import math
 import subprocess
 import sys
 import tomllib
+import uuid
 from pathlib import Path
 
-from . import agy, campaign
+from . import agy, campaign, scoring
 from .evaluation import evaluate
 from .harnesses import HARNESSES, Harness
 from .runner import (ROOT, STATE, check_inputs, corpus_credentials, docker_for, listed_run_files, prepare_full,
-                     resume_experiment, run_experiment, run_lock, saved_levels, summary_markdown, verify_corpus)
+                     resume_experiment, run_experiment, run_lock, saved_levels, status, summary_markdown,
+                     verify_corpus, verify_development)
 from .sandbox import BenchmarkError, CLAUDE_SECCOMP, DEFAULT_IMAGE, Docker, hash_tree
 
 
@@ -32,6 +34,7 @@ def run_options(parser):
     parser.add_argument("--idle-timeout", type=float, default=0, help="Optional agent idle-output limit, seconds; disabled by default")
     parser.add_argument("--level-timeout", type=float, default=600)
     parser.add_argument("--evaluation-timeout", type=float, default=3600)
+    scoring_options(parser)
     parser.add_argument("--max-rounds", type=int, default=20)
     parser.add_argument("--stale-limit", type=int, default=3)
     parser.add_argument("--max-attempts", type=int, default=5)
@@ -48,6 +51,14 @@ def credential_options(parser):
     parser.add_argument("--password-env", default="PUZZLEBENCH_FULL_PASSWORD")
 
 
+def scoring_options(parser, *, resume=False):
+    parser.add_argument("--evaluation-resume-from-best", action=argparse.BooleanOptionalAction,
+                        default=None if resume else True,
+                        help="Backtrack from this run's development best; on resume, an explicit change is recorded")
+    parser.add_argument("--evaluation-backtrack-levels", type=int, default=None if resume else scoring.DEFAULT_BACKTRACK,
+                        help="Positions to step back from the best level (default: 20; 0 retests the best level)")
+
+
 def parser() -> argparse.ArgumentParser:
     result = argparse.ArgumentParser(description="Automated, container-isolated Robot's Revenge benchmarks (Python 3.11+)")
     commands = result.add_subparsers(dest="command", required=True)
@@ -56,6 +67,7 @@ def parser() -> argparse.ArgumentParser:
     resume.add_argument("run_dir")
     resume.add_argument("--round-timeout", type=float,
                         help="Explicitly change the agent timeout for subsequent rounds; recorded in run history")
+    scoring_options(resume, resume=True)
     credential_options(resume)
     batch = commands.add_parser("batch", help="Run a TOML matrix sequentially, with an independent workspace per trial")
     batch.add_argument("config", help="TOML file with [defaults] and [[runs]]")
@@ -79,6 +91,10 @@ def parser() -> argparse.ArgumentParser:
     evaluation.add_argument("run_dir")
     evaluation.add_argument("--full", action="store_true", help="Required to re-evaluate a full/private run")
     credential_options(evaluation)
+    verify = commands.add_parser("verify", help="Score a pending development best from level 1 without a model call")
+    verify.add_argument("run_dir")
+    verify.add_argument("--full", action="store_true", help="Required to verify a full/private run")
+    credential_options(verify)
     return result
 
 
@@ -95,6 +111,8 @@ def validate(args) -> None:
         raise BenchmarkError("Idle timeout and retry delay must be nonnegative")
     if args.end is not None and args.end < 1:
         raise BenchmarkError("--end must be positive")
+    if type(args.evaluation_backtrack_levels) is not int or args.evaluation_backtrack_levels < 0:
+        raise BenchmarkError("--evaluation-backtrack-levels must be a nonnegative integer")
 
 
 def batch_runs(path: Path) -> int:
@@ -165,18 +183,28 @@ def _evaluate_saved(args, run: Path) -> int:
     if args.full and not c["full"]:
         raise BenchmarkError("A public-only run cannot be relabeled as full; create a separate run")
     check_inputs(run, record)
-    if "best_workspace" not in record:
-        raise BenchmarkError("This run has no evaluated solver")
-    source = run / record["best_workspace"]
-    if hash_tree(source) != record["best_workspace_sha256"]:
-        raise BenchmarkError("Saved solver snapshot changed; refusing to attribute its score to the original run")
+    candidate = scoring.pending_candidate(record) if args.command == "verify" else None
+    if candidate is None:
+        if args.command == "verify":
+            print("No pending development score to verify.")
+            return 0
+        if "best_workspace" not in record:
+            raise BenchmarkError("This run has no evaluated solver")
+        source = run / record["best_workspace"]
+        if hash_tree(source) != record["best_workspace_sha256"]:
+            raise BenchmarkError("Saved solver snapshot changed; refusing to attribute its score to the original run")
     archive, password = corpus_credentials(c["full"], args.secret_archive, args.password_env)
     extra = campaign.overlay_key(STATE) if c["full"] and c.get("corpus_version") == campaign.spec.VERSION else None
     with saved_levels(run, record, archive, password, extra) as levels:
+        if candidate is not None:
+            result = verify_development(run, record, candidate, levels, budget=c["evaluation_timeout"])
+            status(run, record, emit=False, evaluation_start=1)
+            (STATE / "summary.md").write_text(summary_markdown())
+            print(f"Verified round {result['round']} from level 1: {result['score']}; verified best: {record['best_score']}")
+            return 0
         verify_corpus(record, levels)
         with docker_for(c) as docker:
             docker.preflight()
-            import uuid
             summary = evaluate(docker, public=run / "inputs", workspace=source, levels=levels,
                                logs=run / ("reevaluation-" + uuid.uuid4().hex[:8]),
                                timeout=c["level_timeout"], total_timeout=c["evaluation_timeout"])
@@ -264,7 +292,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "prepare":
             print(prepare_corpus(args.corpus, args.full))
             return 0
-        if args.command == "evaluate":
+        if args.command in ("evaluate", "verify"):
             return evaluate_saved(args)
     except KeyboardInterrupt:
         return 130

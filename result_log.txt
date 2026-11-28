@@ -11,3 +11,4 @@
 1/29/26,modulo,codex 5.2,600s,level 43
 2/3/26,modulo,opus 4.5,600s,level 37
 4/19/26,coil,opus 4.7,600s,level 102
+11/28/26,robotsrevenge v2.0,gpt 6.1 sol (high),600s,level 210

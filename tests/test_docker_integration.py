@@ -154,6 +154,31 @@ print('boundary OK')
             self.assertTrue(record["rounds"][0]["evaluation"]["complete"])
             self.assertEqual(record["rounds"][0]["workspace_sha256"], sandbox.hash_tree(run / record["best_workspace"]))
 
+    def test_backtracked_solver_cannot_publish_a_broken_prefix(self):
+        levels = self.root / "levels"
+        levels.mkdir()
+        for n in range(1, 12, 2):
+            (levels / f"{n}.level").write_text(SIMPLE.replace("&id=1&", f"&id={n}&"))
+        args = cli.parser().parse_args(["run", "--model", "synthetic", "--end", "11", "--max-rounds", "2",
+                                        "--levels-dir", str(levels), "--evaluation-backtrack-levels", "2"])
+        # The first fixture misses board 9. Its replacement clears 5..11 but breaks board 1.
+        def fixture(fail_at):
+            return (["sh", "-c", "cat >run_solver <<'SH'\n#!/bin/sh\nboard=$(cat)\n"
+                     f'case "$board" in *"&id={fail_at}&"*) echo L;; *) echo F;; esac\n'
+                     "SH\nchmod +x run_solver"], None)
+
+        with mock.patch.object(runner, "STATE", self.root / "state"), \
+             mock.patch.object(harnesses.Harness, "authenticate"), \
+             mock.patch.object(harnesses.Harness, "command", side_effect=[fixture(9), fixture(1)]), \
+             mock.patch.dict(os.environ, {"OPENAI_API_KEY": "synthetic-unused-key"}):
+            run = runner.run_experiment(args)
+        r = json.loads((run / "run.json").read_text())
+        self.assertEqual((r["stop_reason"], r["development_best_score"], r["best_score"]), ("max_rounds", 11, 7))
+        self.assertEqual(r["best_workspace"], r["rounds"][0]["workspace"])
+        second = r["rounds"][1]
+        self.assertEqual(second["evaluation"]["start"], 5)
+        self.assertEqual((second["verification"]["start"], second["verification"]["score"]), (1, 0))
+
     def test_claude_bash_runs_with_credentials_scrubbed_against_local_api(self):
         shutil.copy2(Path(__file__).parent / "fixtures/anthropic_stub.py", self.workspace / "anthropic_stub.py")
         with sandbox.Docker() as docker:

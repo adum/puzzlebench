@@ -94,7 +94,10 @@ For an official run use `python3 benchmark.py run --model MODEL --full`
 with the desired harness. The defaults remain **10 minutes per board** and
 **one hour for the whole scoring pass** per round. A solver can run out of
 scoring time without encountering a board it cannot solve. The separate
-12-hour limits concern model development and overall run time.
+12-hour limits concern model development and overall run time. After the
+first round, new runs retest from 20 positions behind the development best.
+Only a pass from position 1 counts as a verified score; see the
+[development and verification rules](benchmarking.md#public-and-full-evaluation).
 
 To see strengths that a first-failure score hides, replay an archived solver
 **independently on each of the 16 public extension boards**. This makes no
